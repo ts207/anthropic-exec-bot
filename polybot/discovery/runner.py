@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -10,7 +11,13 @@ from polybot.core.holdings import _atomic_json_write
 from polybot.log import log_event
 
 from .allocator import PortfolioAllocator
-from .config import DiscoveryConfig, load_discovery_config
+from .config import (
+    DiscoveryConfig,
+    central_feed_db_path,
+    classifier_budget_db_path,
+    load_discovery_config,
+    opportunity_reachability,
+)
 from .context import build_rule_analyzer
 from .emit import emit_bot_config
 from .gamma_universe import context_from_event, fetch_active_events, is_geopolitical_candidate, merge_refresh
@@ -102,15 +109,30 @@ def grade_markets_command(config_path: Path, *, analyzer=None) -> int:
     group_counts: Counter[str] = Counter(
         correlation_group(context) for context in provisional if context.state in TRADEABLE_STATES
     )
+    selected_live_ids = _select_correlation_group_live_markets(
+        provisional,
+        config.scoring.max_markets_per_correlation_group,
+    )
+    selected_live_counts: Counter[str] = Counter(
+        correlation_group(context)
+        for context in provisional
+        if context.market_id in selected_live_ids
+    )
     provisional_states = {context.market_id: context.state for context in provisional}
     states: Counter[str] = Counter()
     for context in analyzed:
-        # group_counts semantics are "other tradeable markets in this group":
-        # subtract the market's own provisional membership before regrading.
+        # Correlation concentration is a deterministic selection, not an
+        # all-or-nothing demotion. With a limit of two and three otherwise-live
+        # markets, retain the two strongest and demote only the third.
         group = correlation_group(context)
-        others = dict(group_counts)
-        if provisional_states.get(context.market_id) in TRADEABLE_STATES:
+        others = dict(selected_live_counts)
+        if context.market_id in selected_live_ids:
             others[group] = max(0, others.get(group, 0) - 1)
+        elif provisional_states.get(context.market_id) == "LIVE_CONFIRMATION_ELIGIBLE":
+            others[group] = max(
+                others.get(group, 0),
+                config.scoring.max_markets_per_correlation_group,
+            )
         graded = grade_market(context, config.scoring, group_counts=others)
         store.save_context(graded)
         states[graded.state] += 1
@@ -118,6 +140,39 @@ def grade_markets_command(config_path: Path, *, analyzer=None) -> int:
     log_event("discovery_grading", **summary)
     print(json.dumps(summary, indent=2, sort_keys=True))
     return 0
+
+
+def _select_correlation_group_live_markets(
+    provisional: list[MarketContext],
+    limit: int,
+) -> set[str]:
+    """Select at most ``limit`` otherwise-live markets per correlation group.
+
+    Rule quality determines the retained markets; market id is the stable
+    tie-breaker. Liquidity is intentionally absent because book depth sizes
+    orders elsewhere and is not the strategy-selection thesis.
+    """
+    grouped: dict[str, list[MarketContext]] = {}
+    for context in provisional:
+        if context.state != "LIVE_CONFIRMATION_ELIGIBLE":
+            continue
+        grouped.setdefault(correlation_group(context), []).append(context)
+    selected: set[str] = set()
+    for contexts in grouped.values():
+        ranked = sorted(
+            contexts,
+            key=lambda context: (
+                -(
+                    context.scores.get("rule_clarity", 0.0)
+                    + context.scores.get("evidence_observability", 0.0)
+                    + context.scores.get("automation_suitability", 0.0)
+                    - context.scores.get("resolution_risk", 0.0)
+                ),
+                context.market_id,
+            ),
+        )
+        selected.update(context.market_id for context in ranked[: max(0, limit)])
+    return selected
 
 
 def plan_sources_command(config_path: Path, market_id: str | None = None) -> int:
@@ -154,19 +209,31 @@ def scan_opportunities_command(config_path: Path, *, quotes: QuoteProviderProtoc
     from .calibration import CalibrationLog
 
     calibration = CalibrationLog(config.data_dir)
+    forecast_calibrated = calibration.forecast_calibrated()
     opportunities = scan_opportunities(
         contexts,
         config.opportunity,
         quotes,
         allocator,
-        forecast_calibrated=calibration.forecast_calibrated(),
+        forecast_calibrated=forecast_calibrated,
     )
     # Every scan feeds the calibration loop: what we believed, what the
     # market believed, same instant. Resolutions score both later.
     calibration.record_estimates(opportunities)
     group_arbitrage = scan_group_arbitrage(contexts, config.opportunity, quotes)
     payload = [item.as_dict() for item in opportunities]
-    _atomic_json_write(config.data_dir / "opportunities.json", {"opportunities": payload, "group_arbitrage": group_arbitrage})
+    model_pricing = {
+        **opportunity_reachability(config.opportunity),
+        "forecast_calibrated": forecast_calibrated,
+    }
+    _atomic_json_write(
+        config.data_dir / "opportunities.json",
+        {
+            "opportunities": payload,
+            "group_arbitrage": group_arbitrage,
+            "model_pricing": model_pricing,
+        },
+    )
     # opportunities.json is a snapshot (overwritten every cycle); the history
     # file is the time series -- how long edges persist, what spreads do
     # around events -- and is what post-soak analysis actually studies.
@@ -185,6 +252,7 @@ def scan_opportunities_command(config_path: Path, *, quotes: QuoteProviderProtoc
                 "scanned_outcomes": len(opportunities),
                 "executable": [item.as_dict() for item in executable],
                 "group_arbitrage": group_arbitrage,
+                "model_pricing": model_pricing,
                 "blocked": Counter(blocker.split(":")[0] for item in opportunities for blocker in item.blockers),
             },
             indent=2,
@@ -220,6 +288,16 @@ def emit_bot_config_command(config_path: Path, market_id: str, out: Path | None 
         out_path=out,
         ledger_path=str(allocator.state_path),
         classifier_provider=config.classifier.provider if config.classifier.provider != "rule_based" else "anthropic",
+        classifier_budget_db=(
+            str(classifier_budget_db_path(config))
+            if config.classifier_budget.enabled
+            else ""
+        ),
+        classifier_max_escalations_per_hour=config.classifier_budget.max_escalations_per_hour,
+        classifier_max_escalations_per_day=config.classifier_budget.max_escalations_per_day,
+        classifier_max_errors_per_hour=config.classifier_budget.max_classifier_errors_per_hour,
+        central_feed_db=str(central_feed_db_path(config)) if config.central_feed.enabled else "",
+        central_feed_stale_after_seconds=config.central_feed.stale_after_seconds,
     )
     print(json.dumps({"written": str(path), "kind": context.kind, "state": context.state}, indent=2))
     return 0
@@ -333,6 +411,39 @@ def fleet_status_command(config_path: Path) -> int:
     scan = _last_scan(config)
     executable = [o for o in scan if not o.get("blockers")]
     calibration = CalibrationLog(config.data_dir)
+    central_feed_status: dict[str, Any] = fleet_state.get(
+        "central_feed",
+        {
+            "enabled": config.central_feed.enabled,
+            "path": str(central_feed_db_path(config)),
+            "heartbeat": None,
+        },
+    )
+    central_path = central_feed_db_path(config)
+    if config.central_feed.enabled and central_path.exists():
+        try:
+            from polybot.core.central_feed import CentralFeedStore
+
+            central_feed_status = {
+                "enabled": True,
+                **CentralFeedStore(central_path).status(),
+            }
+            heartbeat_raw = central_feed_status.get("heartbeat")
+            if isinstance(heartbeat_raw, str):
+                heartbeat = datetime.fromisoformat(heartbeat_raw.replace("Z", "+00:00"))
+                if heartbeat.tzinfo is None:
+                    heartbeat = heartbeat.replace(tzinfo=timezone.utc)
+                age = max(0.0, (datetime.now(timezone.utc) - heartbeat).total_seconds())
+                central_feed_status["heartbeat_age_seconds"] = round(age, 1)
+                central_feed_status["healthy"] = age <= config.central_feed.stale_after_seconds
+        except Exception as exc:
+            central_feed_status = {
+                "enabled": True,
+                "path": str(central_path),
+                "healthy": False,
+                "error": str(exc),
+            }
+    classifier_budget_status = _classifier_budget_status(config)
 
     status = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -344,6 +455,8 @@ def fleet_status_command(config_path: Path) -> int:
             "last_sync": fleet_state.get("updated_at"),
             "live": fleet_state.get("live"),
         },
+        "central_feed": central_feed_status,
+        "classifier_budget": classifier_budget_status,
         "markets": sorted(markets, key=lambda m: (not m["holding"], m["market_id"])),
         "holding_count": sum(1 for m in markets if m["holding"]),
         "scan": {
@@ -354,10 +467,43 @@ def fleet_status_command(config_path: Path) -> int:
             ],
             "group_arbitrage": _last_scan_arbitrage(config),
         },
+        "model_pricing": {
+            **opportunity_reachability(config.opportunity),
+            "forecast_calibrated": calibration.forecast_calibrated(),
+        },
         "calibration": {"forecast_calibrated": calibration.forecast_calibrated()},
     }
     print(json.dumps(status, indent=2, sort_keys=True))
     return 0
+
+
+def _classifier_budget_status(config: DiscoveryConfig) -> dict[str, Any]:
+    path = classifier_budget_db_path(config)
+    if not config.classifier_budget.enabled:
+        return {"enabled": False, "path": str(path)}
+    if not path.exists():
+        return {
+            "enabled": True,
+            "path": str(path),
+            "initialized": False,
+            "attempts_this_hour": 0,
+            "attempts_today": 0,
+            "errors_this_hour": 0,
+        }
+    from polybot.core.budget import ClassifierBudgetStore
+
+    limits = replace(
+        config.classifier,
+        budget_db_path=str(path),
+        max_escalations_per_hour=config.classifier_budget.max_escalations_per_hour,
+        max_escalations_per_day=config.classifier_budget.max_escalations_per_day,
+        max_classifier_errors_per_hour=config.classifier_budget.max_classifier_errors_per_hour,
+    )
+    return {
+        "enabled": True,
+        "initialized": True,
+        **ClassifierBudgetStore(config.data_dir, path).status(limits),
+    }
 
 
 def funnel_report_command(config_path: Path) -> int:
@@ -393,6 +539,7 @@ def funnel_report_command(config_path: Path) -> int:
         },
         "states": dict(Counter(c.state for c in contexts)),
         "top_blockers": dict(Counter(str(b).split(":")[0] for o in opportunities_raw for b in o.get("blockers", []))),
+        "model_pricing": opportunity_reachability(config.opportunity),
         "portfolio": allocator.snapshot(),
     }
     print(json.dumps(report, indent=2, sort_keys=True, default=str))

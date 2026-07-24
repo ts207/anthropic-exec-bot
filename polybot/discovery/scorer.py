@@ -56,7 +56,10 @@ def grade_market(
     if len(context.rule_text.strip()) < scoring.min_rule_text_chars:
         reasons.append("missing_or_short_resolution_rules")
         return _finalize(context, "RULES_REVIEW_REQUIRED", reasons, scores, group)
-    if not any(o.yes_token_id and o.no_token_id and o.condition_id for o in context.outcomes):
+    if not context.outcomes or not all(
+        o.yes_token_id and o.no_token_id and o.condition_id
+        for o in context.outcomes
+    ):
         return _finalize(context, "RULES_REVIEW_REQUIRED", ["unverified_token_mapping"], scores, group)
     if analysis is None:
         return _finalize(context, "RULES_REVIEW_REQUIRED", ["rule_analysis_missing"], scores, group)

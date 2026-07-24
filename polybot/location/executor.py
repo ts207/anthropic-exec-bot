@@ -550,8 +550,10 @@ class LocationExecutor:
             self.journal.update(journal, "unfilled", target_outcome=target.name)
             return "ENTRY_UNFILLED"
 
+        actual_cost_usd = _paper_fill_cost(buy_result)
+        self._portfolio_reconcile_entry_basis(usd_budget, actual_cost_usd)
         total_entries = self._record_entry_execution()
-        estimated_fill_usd = buy_fill.filled_shares * target_ask
+        estimated_fill_usd = actual_cost_usd if actual_cost_usd is not None else buy_fill.filled_shares * target_ask
         fill_fraction = min(1.0, estimated_fill_usd / usd_budget) if usd_budget > 0 else 0.0
         partial = estimated_fill_usd < entry.min_fill_usd or fill_fraction < entry.min_fill_fraction
         resulting_state = "PARTIALLY_ENTERED" if partial else "ENTERED"
@@ -641,7 +643,7 @@ class LocationExecutor:
         """
         raw = sell_fill.raw
         if isinstance(raw, dict):
-            for key in ("avg_price", "average_price", "price", "avgPrice"):
+            for key in ("net_execution_price", "execution_price", "avg_price", "average_price", "price", "avgPrice"):
                 value = raw.get(key)
                 if value is None:
                     continue
@@ -685,6 +687,10 @@ class LocationExecutor:
     def _portfolio_settle(self, proceeds_usd: float | None) -> None:
         if self.portfolio is not None:
             self.portfolio.settle(proceeds_usd)
+
+    def _portfolio_reconcile_entry_basis(self, reserved_usd: float, actual_cost_usd: float | None) -> None:
+        if self.portfolio is not None and actual_cost_usd is not None:
+            self.portfolio.reconcile_entry_basis(reserved_usd, actual_cost_usd)
 
     def _portfolio_reduce_basis(self, proceeds_usd: float) -> None:
         if self.portfolio is not None and proceeds_usd > 0:
@@ -896,6 +902,16 @@ def _effective_store(config: LocationBotConfig, store: StateStore) -> StateStore
     if config.execution.dry_run and store.data_dir.name != "dry_run":
         return StateStore(store.data_dir / "dry_run")
     return store
+
+
+def _paper_fill_cost(result: Any) -> float | None:
+    if not isinstance(result, dict) or result.get("paper") is not True:
+        return None
+    try:
+        value = float(result.get("total_cost_usd"))
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, value)
 
 
 def _decision_dict(decision: LocationDecision) -> dict[str, Any]:

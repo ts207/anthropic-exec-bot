@@ -30,6 +30,7 @@ class TokenBook:
     asks: list[tuple[float, float]] = field(default_factory=list)
     bids: list[tuple[float, float]] = field(default_factory=list)
     updated_mono: float | None = None
+    revision: int = 0
 
     def staleness(self) -> float | None:
         if self.updated_mono is None:
@@ -70,6 +71,7 @@ class BookCache:
                 "asks": book.asks[:20],
                 "bids": book.bids[:20],
                 "staleness": book.staleness(),
+                "revision": book.revision,
             }
 
     def rest_snapshot(self, token_id: str) -> None:
@@ -159,6 +161,7 @@ class BookCache:
             book.best_ask = book.asks[0][0] if book.asks else _as_float(payload.get("best_ask"))
             book.best_bid = book.bids[0][0] if book.bids else _as_float(payload.get("best_bid"))
             book.updated_mono = time.monotonic()
+            book.revision += 1
 
 
 def _levels(raw: Any) -> list[tuple[float, float]]:

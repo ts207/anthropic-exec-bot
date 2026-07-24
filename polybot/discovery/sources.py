@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 
 from .registry import GENERAL_FAST_FEEDS, WIRE_DOMAINS, bing_news_rss, direct_feeds, google_news_rss, official_domains
@@ -107,3 +109,21 @@ def _domain_from_source(resolution_source: str) -> str | None:
             if netloc:
                 return netloc.removeprefix("www.")
     return None
+
+
+def source_plan_sha256(plan: SourcePlan) -> str:
+    execution_fields = {
+        "market_id": plan.market_id,
+        "rule_text_sha256": plan.rule_text_sha256,
+        "feed_urls": plan.feed_urls,
+        "poll_urls": plan.poll_urls,
+        "auto_trade_domains": plan.auto_trade_domains,
+        "alert_only_domains": plan.alert_only_domains,
+        "escalate_terms": plan.escalate_terms,
+    }
+    encoded = json.dumps(
+        execution_fields,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

@@ -12,10 +12,16 @@ from polybot.core.holdings import _atomic_json_write
 from polybot.core.operator import OperatorGate
 from polybot.log import log_event
 
-from .config import DiscoveryConfig, load_discovery_config
+from .config import (
+    DiscoveryConfig,
+    central_feed_db_path,
+    classifier_budget_db_path,
+    load_discovery_config,
+)
 from .emit import GEO_DATA_ROOT, emit_bot_config
 from .store import DiscoveryStore
-from .types import MarketContext, market_dir_slug
+from .sources import source_plan_sha256
+from .types import TRADEABLE_STATES, MarketContext, market_dir_slug
 
 
 def fleet_operator_dir() -> Path:
@@ -77,8 +83,9 @@ class FleetManager:
         # ties when slots are scarce; market_id keeps the rest deterministic.
         # max_bots <= 0 means uncapped.
         edges = self._last_scan_edges()
+        eligible_states = {"LIVE_CONFIRMATION_ELIGIBLE"} if self.live else TRADEABLE_STATES
         eligible = sorted(
-            (c for c in contexts if c.state == "LIVE_CONFIRMATION_ELIGIBLE"),
+            (c for c in contexts if c.state in eligible_states),
             key=lambda c: (-(edges.get(c.market_id, float("-inf"))), c.market_id),
         )
         if self.config.fleet.max_bots > 0:
@@ -122,16 +129,14 @@ class FleetManager:
 
     def is_holding(self, market_id: str) -> bool:
         base = Path(GEO_DATA_ROOT) / market_dir_slug(market_id)
-        for candidate in (base / "dry_run" / "holdings.json", base / "holdings.json"):
-            if not candidate.exists():
-                continue
-            try:
-                raw = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if isinstance(raw, dict) and raw.get("held_location"):
-                return True
-        return False
+        candidate = base / "holdings.json" if self.live else base / "dry_run" / "holdings.json"
+        if not candidate.exists():
+            return False
+        try:
+            raw = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        return isinstance(raw, dict) and bool(raw.get("held_location"))
 
     # -- reconciliation --
 
@@ -266,7 +271,66 @@ class FleetManager:
             # yaml quotes 'NO' (bare NO is a YAML boolean), so match both forms.
             side_ok = context.kind == "grouped" or f"side: {entry_side}" in text or f"side: '{entry_side}'" in text
             provider_ok = f"provider: {provider}" in text
-            if context.rule_text_sha256 in text and expected_mode in text and side_ok and provider_ok:
+            try:
+                existing = self._load_executor_config(out)
+                live_classifier_ok = (
+                    not self.live
+                    or (
+                        int(existing.classifier.passes) >= 2
+                        and existing.classifier.require_pass_agreement is True
+                    )
+                )
+                expected_central_db = (
+                    str(central_feed_db_path(self.config))
+                    if self.config.central_feed.enabled
+                    else ""
+                )
+                central_feed_ok = (
+                    str(existing.sources.central_feed_db) == expected_central_db
+                    and (
+                        not expected_central_db
+                        or float(existing.sources.central_feed_stale_after_seconds)
+                        == float(self.config.central_feed.stale_after_seconds)
+                    )
+                )
+                expected_budget_db = (
+                    str(classifier_budget_db_path(self.config))
+                    if self.config.classifier_budget.enabled
+                    else ""
+                )
+                classifier_budget_ok = (
+                    str(existing.classifier.budget_db_path) == expected_budget_db
+                    and (
+                        not expected_budget_db
+                        or (
+                            int(existing.classifier.max_escalations_per_hour)
+                            == int(self.config.classifier_budget.max_escalations_per_hour)
+                            and int(existing.classifier.max_escalations_per_day)
+                            == int(self.config.classifier_budget.max_escalations_per_day)
+                            and int(existing.classifier.max_classifier_errors_per_hour)
+                            == int(self.config.classifier_budget.max_classifier_errors_per_hour)
+                        )
+                    )
+                )
+                source_plan_ok = (
+                    str(existing.sources.source_plan_sha256)
+                    == source_plan_sha256(plan)
+                )
+            except (OSError, TypeError, ValueError):
+                live_classifier_ok = False
+                central_feed_ok = False
+                classifier_budget_ok = False
+                source_plan_ok = False
+            if (
+                context.rule_text_sha256 in text
+                and expected_mode in text
+                and side_ok
+                and provider_ok
+                and live_classifier_ok
+                and central_feed_ok
+                and classifier_budget_ok
+                and source_plan_ok
+            ):
                 return out
         return emit_bot_config(
             context,
@@ -277,6 +341,20 @@ class FleetManager:
             dry_run=not self.live,
             entry_side=entry_side,
             classifier_provider=self.config.classifier.provider if self.config.classifier.provider != "rule_based" else "anthropic",
+            classifier_budget_db=(
+                str(classifier_budget_db_path(self.config))
+                if self.config.classifier_budget.enabled
+                else ""
+            ),
+            classifier_max_escalations_per_hour=self.config.classifier_budget.max_escalations_per_hour,
+            classifier_max_escalations_per_day=self.config.classifier_budget.max_escalations_per_day,
+            classifier_max_errors_per_hour=self.config.classifier_budget.max_classifier_errors_per_hour,
+            central_feed_db=(
+                str(central_feed_db_path(self.config))
+                if self.config.central_feed.enabled
+                else ""
+            ),
+            central_feed_stale_after_seconds=self.config.central_feed.stale_after_seconds,
         )
 
     def _entry_usd(self, context: MarketContext) -> float:
@@ -358,7 +436,7 @@ def run_fleet_command(
     """
     from polybot.core.notifier import TelegramNotifier
 
-    from .runner import _load, _run_discovery_cycle
+    from .runner import _classifier_budget_status, _load, _run_discovery_cycle
 
     config, store, allocator = _load(config_path)
     if not config.fleet.enabled:
@@ -373,14 +451,47 @@ def run_fleet_command(
         spawner=spawner,
         notifier=notifier,
     )
+    central_service = None
+    if config.central_feed.enabled:
+        from polybot.core.central_feed import CentralFeedService, CentralFeedStore
+
+        def active_feed_urls() -> list[str]:
+            urls: set[str] = set()
+            for context in manager.desired_markets(store.all_contexts()):
+                plan = store.load_source_plan(context.market_id)
+                if plan is not None:
+                    urls.update(plan.feed_urls)
+            return sorted(urls)
+
+        central_service = CentralFeedService(
+            store=CentralFeedStore(central_feed_db_path(config)),
+            feed_urls_provider=active_feed_urls,
+            poll_seconds=config.central_feed.poll_seconds,
+            max_workers=config.central_feed.max_workers,
+            max_entries_per_feed=config.central_feed.max_entries_per_feed,
+            retention_hours=config.central_feed.retention_hours,
+            aggregator_poll_seconds=config.central_feed.aggregator_poll_seconds,
+            max_urls_per_domain_per_cycle=config.central_feed.max_urls_per_domain_per_cycle,
+        )
     try:
         while True:
             try:
                 _run_discovery_cycle(config_path, config, events_fetch=events_fetch, quotes=quotes, analyzer=analyzer, notifier=notifier, markets_fetch=markets_fetch)
             except Exception as exc:
                 log_event("fleet_discovery_cycle_error", error=str(exc))
+            if central_service is not None:
+                if once:
+                    try:
+                        central_service.poll_once(force=True)
+                    except Exception as exc:
+                        log_event("central_feed_cycle_error", error=str(exc))
+                else:
+                    central_service.start()
             try:
                 summary = manager.sync(store.all_contexts())
+                if central_service is not None:
+                    summary["central_feed"] = central_service.status()
+                summary["classifier_budget"] = _classifier_budget_status(config)
                 _atomic_json_write(config.data_dir / "fleet_state.json", {**summary, "live": live, "updated_at": datetime.now(timezone.utc).isoformat()})
                 print(json.dumps(summary, indent=2, sort_keys=True))
                 for market_id in summary["started"]:
@@ -397,6 +508,8 @@ def run_fleet_command(
                 return 0
             time.sleep(max(60.0, config.schedule.interval_minutes * 60.0))
     finally:
+        if central_service is not None:
+            central_service.stop()
         if once:
             # A one-shot invocation must not leave orphan children behind in
             # tests/CI; the long-running mode keeps bots alive across cycles.

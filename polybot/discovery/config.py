@@ -4,9 +4,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 from polybot.core.config import ClassifierConfig  # noqa: F401
+from polybot.core.config_validation import (
+    load_yaml_object,
+    reject_unknown_dataclass_keys,
+    require_bool,
+    require_integer,
+    require_iso_datetime,
+    require_number,
+    require_probability,
+    require_string_list,
+    require_text,
+    validate_classifier_config,
+)
 from polybot.core.portfolio import AllocatorConfig  # noqa: F401
 
 
@@ -110,6 +120,13 @@ class OpportunityConfig:
     """Edge accounting: estimated probability must clear the executable price
     plus every buffer by min_edge before an outcome is an opportunity."""
 
+    # Model-priced opportunities start in observation mode: estimates, market
+    # mids, edges, and eventual resolutions are recorded, but the allocator
+    # cannot size them. Promotion to "allocatable" is explicit and config
+    # loading rejects a weight/buffer combination whose theoretical best edge
+    # cannot clear min_edge. This does not disable independent confirmation
+    # bots or grouped-market consistency arbitrage.
+    model_pricing_mode: str = "calibration_only"
     min_edge: float = 0.05
     slippage_buffer: float = 0.01
     resolution_risk_buffer: float = 0.02
@@ -152,6 +169,73 @@ class OpportunityConfig:
     # is arguing with itself -- no forecast needed. Minimum net edge after
     # per-leg slippage to report the arb.
     min_group_arb_edge: float = 0.02
+
+
+def opportunity_reachability(config: OpportunityConfig) -> dict[str, Any]:
+    """Return the best edge the model-pricing equation can ever produce.
+
+    This assumes the most favorable possible binary book: zero spread, zero
+    per-market resolution-risk surcharge, and a model probability at the
+    opposite extreme from the market mid. It is therefore an upper bound, not
+    an expected edge. If even this bound misses min_edge, production
+    opportunity allocation is mathematically unreachable.
+    """
+
+    fixed_buffers = (
+        config.slippage_buffer
+        + config.resolution_risk_buffer
+        + config.model_uncertainty_buffer
+    )
+    maximum_probability_lift = max(
+        0.0,
+        config.model_weight - config.disagreement_buffer_scale,
+    )
+    maximum_edge = maximum_probability_lift - fixed_buffers
+    minimum_model_weight = (
+        config.min_edge
+        + config.disagreement_buffer_scale
+        + fixed_buffers
+    )
+    return {
+        "mode": config.model_pricing_mode,
+        "reachable": maximum_edge + 1e-12 >= config.min_edge,
+        "max_theoretical_edge": round(maximum_edge, 6),
+        "min_edge": round(config.min_edge, 6),
+        "edge_headroom": round(maximum_edge - config.min_edge, 6),
+        "minimum_model_weight": round(minimum_model_weight, 6),
+        "model_weight": round(config.model_weight, 6),
+        "disagreement_buffer_scale": round(config.disagreement_buffer_scale, 6),
+        "fixed_buffers": round(fixed_buffers, 6),
+    }
+
+
+def _validate_opportunity_config(config: OpportunityConfig) -> None:
+    require_text(config.model_pricing_mode, "opportunity.model_pricing_mode")
+    if config.model_pricing_mode not in {"calibration_only", "allocatable"}:
+        raise ValueError(
+            "opportunity.model_pricing_mode must be 'calibration_only' or 'allocatable'"
+        )
+    require_probability(config.model_weight, "opportunity.model_weight")
+    for name, value in (
+        ("min_edge", config.min_edge),
+        ("slippage_buffer", config.slippage_buffer),
+        ("resolution_risk_buffer", config.resolution_risk_buffer),
+        ("model_uncertainty_buffer", config.model_uncertainty_buffer),
+        ("disagreement_buffer_scale", config.disagreement_buffer_scale),
+        ("resolution_risk_scale", config.resolution_risk_scale),
+    ):
+        require_number(value, f"opportunity.{name}", minimum=0)
+    require_probability(config.min_edge, "opportunity.min_edge")
+    reachability = opportunity_reachability(config)
+    if config.model_pricing_mode == "allocatable" and not reachability["reachable"]:
+        raise ValueError(
+            "opportunity model pricing is unreachable in allocatable mode: "
+            f"max_theoretical_edge={reachability['max_theoretical_edge']:.4f} "
+            f"is below min_edge={config.min_edge:.4f}; use "
+            "model_pricing_mode: calibration_only or raise model_weight to at "
+            f"least {reachability['minimum_model_weight']:.4f} before "
+            "market-specific risk"
+        )
 
 
 @dataclass(frozen=True)
@@ -197,6 +281,35 @@ class FleetConfig:
 
 
 @dataclass(frozen=True)
+class CentralFeedConfig:
+    """One feed fetcher shared by every fleet-managed market process."""
+
+    enabled: bool = False
+    # Empty resolves to <discovery data_dir>/central_feed.sqlite3.
+    db_path: str = ""
+    poll_seconds: float = 2.0
+    max_workers: int = 12
+    max_entries_per_feed: int = 50
+    aggregator_poll_seconds: float = 30.0
+    max_urls_per_domain_per_cycle: int = 8
+    retention_hours: float = 72.0
+    stale_after_seconds: float = 60.0
+
+
+@dataclass(frozen=True)
+class ClassifierBudgetConfig:
+    """Fleet-wide model-call circuit breaker shared by every market bot."""
+
+    enabled: bool = True
+    # Empty resolves to <discovery data_dir>/classifier_budget.sqlite3.
+    db_path: str = ""
+    # These count actual model calls, including screen and confirm passes.
+    max_escalations_per_hour: int = 60
+    max_escalations_per_day: int = 500
+    max_classifier_errors_per_hour: int = 20
+
+
+@dataclass(frozen=True)
 class DiscoveryConfig:
     universe: UniverseConfig = field(default_factory=UniverseConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
@@ -204,6 +317,8 @@ class DiscoveryConfig:
     allocator: AllocatorConfig = field(default_factory=AllocatorConfig)
     schedule: ScheduleConfig = field(default_factory=ScheduleConfig)
     fleet: FleetConfig = field(default_factory=FleetConfig)
+    central_feed: CentralFeedConfig = field(default_factory=CentralFeedConfig)
+    classifier_budget: ClassifierBudgetConfig = field(default_factory=ClassifierBudgetConfig)
     classifier: ClassifierConfig = field(default_factory=ClassifierConfig)
     estimator: "EstimatorConfig" = field(default_factory=lambda: _estimator_config_default())
     data_dir: Path = Path("data/discovery")
@@ -217,23 +332,323 @@ def _estimator_config_default():
 
 
 def load_discovery_config(path: Path) -> DiscoveryConfig:
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise ValueError(f"{path} must contain a YAML object")
+    raw = load_yaml_object(path)
+    reject_unknown_dataclass_keys(raw, DiscoveryConfig, context=str(path))
     from .estimator import EstimatorConfig
 
-    return DiscoveryConfig(
+    config = DiscoveryConfig(
         universe=UniverseConfig(**_section(raw, "universe")),
         scoring=ScoringConfig(**_section(raw, "scoring")),
         opportunity=OpportunityConfig(**_section(raw, "opportunity")),
         allocator=AllocatorConfig(**_section(raw, "allocator")),
         schedule=ScheduleConfig(**_section(raw, "schedule")),
         fleet=FleetConfig(**_section(raw, "fleet")),
+        central_feed=CentralFeedConfig(**_section(raw, "central_feed")),
+        classifier_budget=ClassifierBudgetConfig(**_section(raw, "classifier_budget")),
         classifier=ClassifierConfig(**_section(raw, "classifier")),
         estimator=EstimatorConfig(**_section(raw, "estimator")),
         data_dir=Path(str(raw.get("data_dir", "data/discovery"))),
         logs_dir=Path(str(raw.get("logs_dir", "logs"))),
     )
+    _validate_discovery_config(config)
+    return config
+
+
+def _validate_discovery_config(config: DiscoveryConfig) -> None:
+    universe = config.universe
+    require_integer(universe.max_events, "universe.max_events", minimum=1)
+    require_integer(universe.page_size, "universe.page_size", minimum=1)
+    require_number(universe.min_liquidity, "universe.min_liquidity", minimum=0)
+    require_number(universe.min_volume, "universe.min_volume", minimum=0)
+    require_number(
+        universe.max_days_to_deadline,
+        "universe.max_days_to_deadline",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    for field_name in ("include_keywords", "exclude_keywords", "include_tags"):
+        require_string_list(getattr(universe, field_name), f"universe.{field_name}")
+
+    scoring = config.scoring
+    require_integer(scoring.min_rule_text_chars, "scoring.min_rule_text_chars", minimum=1)
+    for field_name in (
+        "min_clarity_live",
+        "min_clarity_paper",
+        "min_observability_live",
+        "min_observability_paper",
+        "min_automation_live",
+        "max_resolution_risk_live",
+        "max_spread_live",
+        "small_live_liquidity_fraction",
+    ):
+        require_probability(getattr(scoring, field_name), f"scoring.{field_name}")
+    for field_name in (
+        "min_liquidity_live",
+        "min_liquidity_paper",
+        "small_live_min_order_usd",
+        "resolution_risk_scale",
+    ):
+        require_number(getattr(scoring, field_name), f"scoring.{field_name}", minimum=0)
+    require_number(
+        scoring.max_days_to_deadline_live,
+        "scoring.max_days_to_deadline_live",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    require_integer(
+        scoring.max_markets_per_correlation_group,
+        "scoring.max_markets_per_correlation_group",
+        minimum=1,
+    )
+    for field_name in (
+        "allow_discretionary_paper",
+        "small_live_enabled",
+        "allow_fixture_analysis_live",
+    ):
+        require_bool(getattr(scoring, field_name), f"scoring.{field_name}")
+    if scoring.min_clarity_live < scoring.min_clarity_paper:
+        raise ValueError("scoring.min_clarity_live must be at least min_clarity_paper")
+    if scoring.min_observability_live < scoring.min_observability_paper:
+        raise ValueError(
+            "scoring.min_observability_live must be at least min_observability_paper"
+        )
+
+    _validate_opportunity_config(config.opportunity)
+    opportunity = config.opportunity
+    for field_name in (
+        "max_entry_price",
+        "max_spread",
+        "min_group_arb_edge",
+    ):
+        require_probability(getattr(opportunity, field_name), f"opportunity.{field_name}")
+    require_number(
+        opportunity.forecast_max_age_hours,
+        "opportunity.forecast_max_age_hours",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    require_integer(
+        opportunity.min_resolved_for_calibration,
+        "opportunity.min_resolved_for_calibration",
+        minimum=1,
+    )
+    require_bool(
+        opportunity.require_calibrated_forecast,
+        "opportunity.require_calibrated_forecast",
+    )
+    require_bool(opportunity.scan_no_side, "opportunity.scan_no_side")
+    require_text(opportunity.forecast_data_root, "opportunity.forecast_data_root")
+    if not isinstance(opportunity.probability_estimates, dict):
+        raise ValueError("opportunity.probability_estimates must be an object")
+    for market_id, outcomes in opportunity.probability_estimates.items():
+        require_text(market_id, "opportunity.probability_estimates market id")
+        if not isinstance(outcomes, dict):
+            raise ValueError(
+                f"opportunity.probability_estimates[{market_id!r}] must be an object"
+            )
+        metadata_keys = {str(key) for key in outcomes if str(key).startswith("_")}
+        unknown_metadata = sorted(metadata_keys - {"_decay", "_as_of"})
+        if unknown_metadata:
+            raise ValueError(
+                f"opportunity.probability_estimates[{market_id!r}] contains "
+                f"unknown metadata: {', '.join(unknown_metadata)}"
+            )
+        if "_decay" in outcomes:
+            require_bool(
+                outcomes["_decay"],
+                f"opportunity.probability_estimates[{market_id!r}]['_decay']",
+            )
+        if "_as_of" in outcomes:
+            require_iso_datetime(
+                outcomes["_as_of"],
+                f"opportunity.probability_estimates[{market_id!r}]['_as_of']",
+            )
+        if outcomes.get("_decay") and "_as_of" not in outcomes:
+            raise ValueError(
+                f"opportunity.probability_estimates[{market_id!r}] "
+                "_decay requires _as_of"
+            )
+        for outcome, probability in outcomes.items():
+            if str(outcome).startswith("_"):
+                continue
+            require_probability(
+                probability,
+                f"opportunity.probability_estimates[{market_id!r}][{outcome!r}]",
+            )
+
+    allocator = config.allocator
+    for field_name in (
+        "per_order_usd",
+        "per_market_usd",
+        "per_event_usd",
+        "per_group_usd",
+        "daily_usd",
+        "total_usd",
+        "max_per_deadline_week_usd",
+        "per_region_usd",
+        "max_drawdown_usd",
+    ):
+        require_number(
+            getattr(allocator, field_name),
+            f"allocator.{field_name}",
+            minimum=0,
+            minimum_exclusive=True,
+        )
+    require_integer(
+        allocator.max_open_positions,
+        "allocator.max_open_positions",
+        minimum=1,
+    )
+    if allocator.per_order_usd > allocator.per_market_usd:
+        raise ValueError("allocator.per_order_usd must not exceed per_market_usd")
+    if allocator.per_market_usd > allocator.total_usd:
+        raise ValueError("allocator.per_market_usd must not exceed total_usd")
+    if allocator.per_event_usd > allocator.total_usd:
+        raise ValueError("allocator.per_event_usd must not exceed total_usd")
+    if allocator.per_group_usd > allocator.total_usd:
+        raise ValueError("allocator.per_group_usd must not exceed total_usd")
+    if allocator.per_region_usd > allocator.total_usd:
+        raise ValueError("allocator.per_region_usd must not exceed total_usd")
+    if allocator.daily_usd > allocator.total_usd:
+        raise ValueError("allocator.daily_usd must not exceed total_usd")
+    if allocator.max_per_deadline_week_usd > allocator.total_usd:
+        raise ValueError(
+            "allocator.max_per_deadline_week_usd must not exceed total_usd"
+        )
+
+    require_number(
+        config.schedule.interval_minutes,
+        "schedule.interval_minutes",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    fleet = config.fleet
+    require_bool(fleet.enabled, "fleet.enabled")
+    require_bool(fleet.auto_ack, "fleet.auto_ack")
+    require_integer(fleet.max_bots, "fleet.max_bots", minimum=0)
+    require_integer(
+        fleet.max_restarts_per_hour,
+        "fleet.max_restarts_per_hour",
+        minimum=1,
+    )
+    require_number(
+        fleet.heartbeat_stale_seconds,
+        "fleet.heartbeat_stale_seconds",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    if fleet.position_mode not in {"off", "alert_only", "dry_run", "live"}:
+        raise ValueError(
+            "fleet.position_mode must be one of off, alert_only, dry_run, live"
+        )
+    if fleet.auto_ack and fleet.position_mode != "live":
+        raise ValueError("fleet.auto_ack may only be true when position_mode is live")
+    require_text(fleet.generated_dir, "fleet.generated_dir")
+
+    require_bool(config.central_feed.enabled, "central_feed.enabled")
+    for field_name in (
+        "poll_seconds",
+        "aggregator_poll_seconds",
+        "retention_hours",
+        "stale_after_seconds",
+    ):
+        require_number(
+            getattr(config.central_feed, field_name),
+            f"central_feed.{field_name}",
+            minimum=0,
+            minimum_exclusive=True,
+        )
+    require_integer(config.central_feed.max_workers, "central_feed.max_workers", minimum=1)
+    require_integer(
+        config.central_feed.max_entries_per_feed,
+        "central_feed.max_entries_per_feed",
+        minimum=1,
+    )
+    require_integer(
+        config.central_feed.max_urls_per_domain_per_cycle,
+        "central_feed.max_urls_per_domain_per_cycle",
+        minimum=1,
+    )
+    require_text(config.central_feed.db_path, "central_feed.db_path", allow_empty=True)
+    if config.central_feed.aggregator_poll_seconds < config.central_feed.poll_seconds:
+        raise ValueError(
+            "central_feed.aggregator_poll_seconds must be at least poll_seconds"
+        )
+    if config.central_feed.stale_after_seconds <= config.central_feed.poll_seconds:
+        raise ValueError("central_feed.stale_after_seconds must exceed poll_seconds")
+
+    require_bool(config.classifier_budget.enabled, "classifier_budget.enabled")
+    for field_name in (
+        "max_escalations_per_hour",
+        "max_escalations_per_day",
+        "max_classifier_errors_per_hour",
+    ):
+        require_integer(
+            getattr(config.classifier_budget, field_name),
+            f"classifier_budget.{field_name}",
+            minimum=0,
+        )
+    require_text(
+        config.classifier_budget.db_path,
+        "classifier_budget.db_path",
+        allow_empty=True,
+    )
+    if (
+        config.classifier_budget.enabled
+        and config.classifier_budget.max_escalations_per_hour <= 0
+        and config.classifier_budget.max_escalations_per_day <= 0
+    ):
+        raise ValueError(
+            "enabled classifier_budget requires an hourly or daily attempt cap"
+        )
+
+    validate_classifier_config(
+        config.classifier,
+        allowed_providers={
+            "rule_based",
+            "anthropic",
+            "claude_cli",
+            "claude-cli",
+            "claude_code_cli",
+        },
+    )
+    estimator = config.estimator
+    require_bool(estimator.enabled, "estimator.enabled")
+    require_bool(estimator.use_portwatch, "estimator.use_portwatch")
+    require_text(estimator.model, "estimator.model")
+    require_number(
+        estimator.refresh_hours,
+        "estimator.refresh_hours",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+    require_integer(estimator.max_per_cycle, "estimator.max_per_cycle", minimum=1)
+    require_integer(
+        estimator.cli_timeout_seconds,
+        "estimator.cli_timeout_seconds",
+        minimum=1,
+    )
+    require_integer(
+        estimator.max_rule_text_chars,
+        "estimator.max_rule_text_chars",
+        minimum=1,
+    )
+    require_number(
+        estimator.rate_limit_cooldown_minutes,
+        "estimator.rate_limit_cooldown_minutes",
+        minimum=0,
+        minimum_exclusive=True,
+    )
+
+
+def central_feed_db_path(config: DiscoveryConfig) -> Path:
+    configured = str(config.central_feed.db_path).strip()
+    return Path(configured) if configured else config.data_dir / "central_feed.sqlite3"
+
+
+def classifier_budget_db_path(config: DiscoveryConfig) -> Path:
+    configured = str(config.classifier_budget.db_path).strip()
+    return Path(configured) if configured else config.data_dir / "classifier_budget.sqlite3"
 
 
 def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:

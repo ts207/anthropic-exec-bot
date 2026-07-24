@@ -26,15 +26,38 @@ anthropic` to use the metered API exclusively.
 ## 2. Paper mode (the default posture — cannot trade)
 
 ```bash
-make paper          # the whole-universe autopilot, alert-only + dry-run
+make paper          # the whole-universe autopilot, simulated execution only
 ```
 
 This discovers every geopolitical market on Polymarket, reads and grades
 each market's resolution rules, builds news-source plans, scans both sides
 of every outcome for edge, spawns one watcher bot per eligible market, and
 sends you Telegram alerts for qualifying news, new eligible markets, new
-executable edges, and group arbitrages. No order can leave: every bot is
-dry-run and armed `alert_only`.
+executable edges, and group arbitrages. No exchange order can leave: every bot
+uses the stateful paper broker and is armed `dry_run`. Use `make watch-only`
+when alerts without simulated entries or exits are desired.
+
+Paper FAK orders walk the public CLOB depth available inside their limit
+price; thin books produce partial fills rather than unlimited top-quote fills.
+Displayed liquidity cannot be reused until a new book revision arrives, and
+books older than `execution.paper_max_book_age_seconds` fail closed. Cash,
+fees, token balances, partial exposure, and actual filled cost basis persist
+in the paper state.
+
+The fleet also starts one central RSS/Atom fetcher. Generated bots consume
+their subscribed rows from `data/discovery/central_feed.sqlite3` instead of
+polling the same common publishers independently. This path is fail-closed:
+if the producer heartbeat becomes stale, bots keep direct poll-URL monitoring
+but do not fall back to per-bot RSS requests. `make status` reports the central
+heartbeat, feed-error count, and stored-row count.
+
+Classifier calls are fleet-global too. Generated bots atomically reserve each
+screen call and the entire confirm-pass group in
+`data/discovery/classifier_budget.sqlite3`; `make status` reports current
+hour/day usage and remaining capacity. Hand-written standalone bot configs
+without `classifier.budget_db_path` retain their local JSON budget. Publisher
+page promotion is single-flight cached in the central-feed database, so
+related markets reuse one normalized full-text fetch.
 
 While it runs (from another terminal):
 
@@ -46,6 +69,24 @@ make calibration    # are the probability estimates beating the market?
 
 Let this soak for at least 1–2 weeks. The funnel and calibration reports —
 not a good day — are what justify going live.
+
+The model-priced opportunity scanner also ships in
+`opportunity.model_pricing_mode: calibration_only`. It still records every
+estimate, market midpoint, computed edge, and resolution, but cannot allocate
+model-priced exposure. `make status` and `make funnel` report the pricing
+equation's maximum theoretical edge and required model weight.
+
+After calibration proves the estimator adds value, model-priced ranking and
+allocation can be promoted independently:
+
+```yaml
+opportunity:
+  model_pricing_mode: "allocatable"
+  # Set model_weight from calibration evidence. Config loading fails if
+  # the resulting equation cannot clear min_edge even theoretically.
+```
+
+Confirmation-bot live execution does not require this promotion.
 
 ## 3. Going live (deliberate, two changes + a flag)
 
