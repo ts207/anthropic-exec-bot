@@ -283,6 +283,7 @@ def fetch_article(url: str, user_agent: str = "polybot/0.1") -> Article:
     raw_text = parser.text()
     title = parser.title or _first_line(raw_text) or url
     published_at = _extract_published_at(markup)
+    byline = _extract_byline(markup)
 
     # Prefer the untruncated Apollo-state body over the DOM text whenever it's
     # available and actually more complete; never regress below the DOM parse.
@@ -302,6 +303,7 @@ def fetch_article(url: str, user_agent: str = "polybot/0.1") -> Article:
         raw_text=raw_text,
         hash=digest,
         source_kind="article",
+        byline=byline,
     )
 
 
@@ -437,6 +439,7 @@ def fetch_feed_articles(
         link = _feed_link(item) or feed_url
         published_at = _child_text(item, "pubDate") or _child_text(item, "published") or _child_text(item, "updated") or None
         source_url = _source_url(item)
+        source_name = _source_name(item)
         article_url = link
         domain_url = source_url or link
         raw_text = "\n".join(part for part in (title, summary) if part).strip()
@@ -458,6 +461,8 @@ def fetch_feed_articles(
                 raw_text=raw_text,
                 hash=digest,
                 source_kind="feed",
+                byline=_child_text(item, "author") or source_name,
+                origin_organization=source_name,
             )
         )
         if len(articles) >= limit:
@@ -540,6 +545,11 @@ def promote_feed_article(article: Article, user_agent: str = "polybot/0.1") -> A
         raw_text=promoted.raw_text,
         hash=hashlib.sha256(f"promoted\n{promoted.url}\n{promoted.title}\n{promoted.raw_text}".encode("utf-8")).hexdigest(),
         source_kind="article",
+        byline=promoted.byline or article.byline,
+        origin_organization=(
+            promoted.origin_organization
+            or article.origin_organization
+        ),
     )
 
 
@@ -556,6 +566,8 @@ def _promote_with_feed_text(article: Article, target_url: str) -> Article | None
         raw_text=article.raw_text,
         hash=hashlib.sha256(f"promoted-summary\n{target_url}\n{article.title}\n{article.raw_text}".encode("utf-8")).hexdigest(),
         source_kind=source_kind,
+        byline=article.byline,
+        origin_organization=article.origin_organization,
     )
 
 
@@ -660,6 +672,41 @@ def _source_url(item: ElementTree.Element) -> str | None:
         return url
     text = (source.text or "").strip()
     return text if text.startswith(("http://", "https://")) else None
+
+
+def _source_name(item: ElementTree.Element) -> str:
+    source = item.find("source")
+    if source is None:
+        source = item.find("{http://www.w3.org/2005/Atom}source")
+    if source is None:
+        return ""
+    return _clean_text(source.text or "")
+
+
+def _extract_byline(markup: str) -> str:
+    soup = BeautifulSoup(markup, "lxml")
+    for key in (
+        "author",
+        "article:author",
+        "byl",
+        "parsely-author",
+        "dc.creator",
+    ):
+        value = _meta_content(soup, key)
+        if value and value.strip():
+            return _clean_text(value)[:300]
+    for selector in (
+        "[rel='author']",
+        ".byline",
+        "[class*='byline']",
+        "[data-testid*='byline']",
+    ):
+        node = soup.select_one(selector)
+        if node is not None:
+            value = _clean_text(node.get_text(" ", strip=True))
+            if value:
+                return value[:300]
+    return ""
 
 
 def _clean_text(value: str) -> str:

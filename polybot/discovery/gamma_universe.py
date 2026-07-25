@@ -103,10 +103,16 @@ def context_from_event(event: dict[str, Any]) -> MarketContext | None:
     markets_raw = [m for m in (event.get("markets") or []) if isinstance(m, dict)]
     if not markets_raw:
         return None
+    now = datetime.now(timezone.utc).isoformat()
     metas = []
     for raw in markets_raw:
         try:
-            metas.append((raw, market_from_gamma(event, raw)))
+            metas.append(
+                (
+                    raw,
+                    market_from_gamma(event, raw, observed_at=now),
+                )
+            )
         except ValueError:
             continue
     if not metas:
@@ -135,6 +141,8 @@ def context_from_event(event: dict[str, Any]) -> MarketContext | None:
                 active=meta.active,
                 closed=meta.closed,
                 accepting_orders=meta.accepting_orders,
+                fee_schedule=meta.fee_schedule,
+                fee_schedule_error=meta.fee_schedule_error,
             )
         )
 
@@ -148,7 +156,6 @@ def context_from_event(event: dict[str, Any]) -> MarketContext | None:
     digest = hashlib.sha256(rule_text.encode("utf-8")).hexdigest() if rule_text else ""
 
     deadline = str(event.get("endDate") or (markets_raw[0].get("endDate") if markets_raw else "") or "")
-    now = datetime.now(timezone.utc).isoformat()
     return MarketContext(
         market_id=market_id,
         kind="grouped" if grouped else "binary",

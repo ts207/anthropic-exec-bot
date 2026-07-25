@@ -13,5 +13,7 @@ class Article:
     raw_text: str
     hash: str
     source_kind: str = "article"
+    byline: str = ""
+    origin_organization: str = ""
 
 __all__ = ["Article"]
